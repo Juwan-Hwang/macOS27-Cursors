@@ -206,6 +206,10 @@ def build_windows(cursors):
 
 
 # ---------------------------------------------------------------- Linux (Xcursor)
+# Nominal sizes the desktop picks from. The image canvas is 4/3 of the
+# nominal size (24 -> 32 px, as in WhiteSur and other themes): using the
+# nominal size as the canvas made every cursor look a third too small
+# next to other themes at the same system setting.
 X_SIZES = [24, 32, 48, 64, 96]
 X_ALIASES = {
     'arrow': ['default', 'left_ptr', 'top_left_arrow', 'arrow', 'right_ptr'],
@@ -246,13 +250,14 @@ X_ALIASES = {
 def write_xcursor(c, path):
     images = []
     for N in X_SIZES:
-        frames, hx, hy = square(c, N / 32, N)
+        canvas = round(N * 4 / 3)
+        frames, hx, hy = square(c, canvas / 32, canvas)
         images += [(N, hx, hy, f) for f in frames]
     delay = max(1, round(c.delay * 1000)) if c.frames > 1 else 0
     pos, toc, chunks = 16 + 12 * len(images), b'', b''
     for N, hx, hy, f in images:
         toc += struct.pack('<III', 0xFFFD0002, N, pos + len(chunks))
-        chunks += struct.pack('<9I', 36, 0xFFFD0002, N, 1, N, N, hx, hy, delay) + f.tobytes('raw', 'BGRa')
+        chunks += struct.pack('<9I', 36, 0xFFFD0002, N, 1, f.width, f.height, hx, hy, delay) + f.tobytes('raw', 'BGRa')
     open(path, 'wb').write(b'Xcur' + struct.pack('<III', 16, 0x10000, len(images)) + toc + chunks)
 
 
