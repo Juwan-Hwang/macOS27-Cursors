@@ -50,6 +50,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command "Add-Type -MemberDefiniti
 
 echo.
 echo Done - the macOS 27 Golden Gate cursors are now active.
+echo Changing the pointer size in Settings resets Windows to its default cursors:
+echo choose the size first, then run this script again.
 echo To undo: Mouse settings - Pointers - choose "Windows Default" and click Apply.
 echo.
 pause

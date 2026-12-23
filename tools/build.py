@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Build cursor themes for macOS (Mousecape), Windows (.cur/.ani + install.inf) and Linux (Xcursor)
+"""Build cursor themes for macOS (Mousecape), Windows (.cur/.ani + install.bat) and Linux (Xcursor)
 from the extracted macOS sources in ../source.
 
-Requires: Python 3.9+, Pillow, poppler-utils (pdftocairo, pdfinfo).
+Requires: Python 3.9+, Pillow, pyoxipng, poppler-utils (pdftocairo, pdfinfo).
 Usage:    python3 tools/build.py            # writes ./themes
 """
 import io, json, os, plistlib, shutil, struct, subprocess, tempfile
@@ -25,9 +25,10 @@ class Cursor:
         self.frames, self.delay, self.render = frames, delay, render
 
 
-def pdf_cursor(name, folder):
+def pdf_cursor(name, folder, shadow=True):
     """Vector cursor from HIServices: cursor.pdf (frames stacked vertically) + info.plist.
-    The shadow described in info.plist is drawn at runtime by macOS, so we bake it in."""
+    The shadow described in info.plist is drawn at runtime by macOS, so we bake it in
+    (shadow=False leaves it out, for Windows, which draws its own pointer shadow)."""
     p = plistlib.load(open(os.path.join(folder, 'info.plist'), 'rb'))
     frames = int(p.get('frames', 1) or 1)
     info = subprocess.run(['pdfinfo', os.path.join(folder, 'cursor.pdf')], capture_output=True, text=True).stdout
@@ -49,7 +50,7 @@ def pdf_cursor(name, folder):
         fh, result = H / frames, []
         for i in range(frames):
             f = sheet.crop((0, round(i * fh), W, round((i + 1) * fh)))
-            if color and blur > 0:
+            if shadow and color and blur > 0:
                 a = f.getchannel('A').point(lambda v: int(v * color[-1]))
                 sh = Image.new('RGBA', f.size, (0, 0, 0, 0)); sh.putalpha(a)
                 sh = sh.filter(ImageFilter.GaussianBlur(blur * scale / 2))
@@ -83,56 +84,57 @@ def skylight_cursor(name, cid):
     return Cursor(name, info['w'], info['h'], info['hot'][0], info['hot'][1], frames, info['delay'], render)
 
 
-def load_all():
+def load_all(shadow=True):
     cur = {}
     for d in sorted(os.listdir(SRC_HIS)):
         path = os.path.join(SRC_HIS, d)
         if d != 'macos27' and os.path.isdir(path):
-            cur[d] = pdf_cursor(d, path)
+            cur[d] = pdf_cursor(d, path, shadow)
     for d in sorted(os.listdir(os.path.join(SRC_HIS, 'macos27'))):   # Golden Gate glove hands override
-        cur[d] = pdf_cursor(d, os.path.join(SRC_HIS, 'macos27', d))
+        cur[d] = pdf_cursor(d, os.path.join(SRC_HIS, 'macos27', d), shadow)
     for name, cid in SKYLIGHT_USED.items():
         cur[name] = skylight_cursor(name, cid)
     return cur
 
 
-def square(c, scale, N):
-    """Place a cursor on an NxN canvas (Windows/X11 want square images). Shifts or shrinks to fit."""
-    frames = c.render(scale)
-    hx, hy = c.hx * scale, c.hy * scale
+def _bbox(frames):
     bb = None
     for f in frames:
         b = f.getbbox()
         if b:
             bb = b if bb is None else (min(bb[0], b[0]), min(bb[1], b[1]), max(bb[2], b[2]), max(bb[3], b[3]))
-    bb = bb or (0, 0, 1, 1)
-    bw, bh = bb[2] - bb[0], bb[3] - bb[1]
-    out = []
-    if bw > N or bh > N:
-        k = N / max(bw, bh)
-        for f in frames:
-            cv = Image.new('RGBA', (N, N), (0, 0, 0, 0))
-            cv.alpha_composite(f.crop(bb).resize((max(1, round(bw * k)), max(1, round(bh * k))), Image.LANCZOS))
-            out.append(cv)
-        hx, hy = (hx - bb[0]) * k, (hy - bb[1]) * k
-    else:
-        dx = max(min(0, N - bb[2]), -bb[0]); dy = max(min(0, N - bb[3]), -bb[1])
-        for f in frames:
-            big = Image.new('RGBA', (max(N, f.width), max(N, f.height)), (0, 0, 0, 0))
-            big.paste(f, (dx, dy), f)
-            out.append(big.crop((0, 0, N, N)))
-        hx, hy = hx + dx, hy + dy
+    return bb or (0, 0, 1, 1)
+
+
+def place(c, scale, N):
+    """Put a cursor on an NxN canvas at exactly `scale`. Never shrinks or crops the artwork:
+    it is only shifted (with its hot spot) when it would cross the right or bottom edge."""
+    frames = c.render(scale)
+    bb = _bbox(frames)
+    if bb[2] - bb[0] > N or bb[3] - bb[1] > N:
+        raise ValueError(f'{c.name}: {bb[2] - bb[0]}x{bb[3] - bb[1]} px does not fit {N}x{N}')
+    dx = max(min(0, N - bb[2]), -bb[0]); dy = max(min(0, N - bb[3]), -bb[1])
+    out = [f.crop((-dx, -dy, N - dx, N - dy)) for f in frames]   # dx, dy <= 0; outside pads transparent
     clamp = lambda v: min(N - 1, max(0, round(v)))
-    return out, clamp(hx), clamp(hy)
+    return out, clamp(c.hx * scale + dx), clamp(c.hy * scale + dy)
 
 
 # ---------------------------------------------------------------- Windows
-WIN_SIZES = [32, 48, 64, 96, 128]          # 100% .. 400% scaling
-# Windows refuses to load an ANI frame whose embedded CUR resource is too
-# large (a raw frame with all five sizes above is ~136 KiB and fails).
-# Animation frames therefore store the same images PNG-compressed, which is
-# lossless: every size, the hot spots and the frame timing stay identical
-# to the static cursors, only each frame shrinks below the loader's limit.
+# Windows asks for one square image per cursor: 32 px x pointer-size step
+# (slider 1-4 = 32/48/64/80 px) x display scaling (100-300 %). Every size
+# those combinations produce is stored, so Windows never has to resample.
+WIN_SIZES = sorted({round(b * d) for b in (32, 48, 64, 80) for d in (1, 1.25, 1.5, 1.75, 2, 2.25, 2.5, 3)})
+# Two Windows themes: Standard is macOS size at pointer size 1 (1x/1.5x/2x/2.5x
+# at slider 1-4); Half-step draws the artwork at 5/6 of that, giving the steps
+# in between (0.83x/1.25x/1.67x/2.08x).
+WIN_VARIANTS = [(THEME, 'macOS 27 Golden Gate', 1.0),
+                (THEME + '-HalfStep', 'macOS 27 Golden Gate (Half-step)', 5 / 6)]
+# Windows refuses an ANI frame whose embedded CUR resource is too large:
+# 75,712 bytes loads, 95,831 bytes does not (tested on Windows 11). Frames
+# are PNG-compressed with oxipng (lossless) and keep as many sizes as fit,
+# always including the largest, so a missing size is scaled down, never up.
+ANI_FRAME_LIMIT = 75712
+ANI_PRIORITY = (32, 48, 64, 96, 128, 240, 40, 80, 160, 192, 60, 72, 56, 120, 144, 200, 180, 112, 108, 100, 84, 140)
 
 
 def _dib(im):
@@ -154,6 +156,15 @@ def _png(im):
     buf = io.BytesIO(); im.save(buf, 'PNG'); return buf.getvalue()
 
 
+def _png_small(im):
+    try:
+        import oxipng
+    except ImportError:          # still lossless, just larger, so fewer sizes fit per ANI frame
+        buf = io.BytesIO(); im.save(buf, 'PNG', optimize=True); return buf.getvalue()
+    return oxipng.optimize_from_memory(_png(im), level=4, optimize_alpha=True,
+                                       deflate=oxipng.Deflaters.libdeflater(12))
+
+
 def _cur(entries):
     offset, dirs, body = 6 + 16 * len(entries), b'', b''
     for N, hx, hy, data in entries:
@@ -162,20 +173,26 @@ def _cur(entries):
     return struct.pack('<HHH', 0, 2, len(entries)) + dirs + body
 
 
-def write_windows_cursor(c, base):
-    per = [square(c, N / 32, N) for N in WIN_SIZES]
-    if c.frames == 1:
-        open(base + '.cur', 'wb').write(_cur([(N, hx, hy, _dib(fr[0])) for N, (fr, hx, hy) in zip(WIN_SIZES, per)]))
-        return os.path.basename(base) + '.cur'
-    icons = [_cur([(N, hx, hy, _png(fr[k])) for N, (fr, hx, hy) in zip(WIN_SIZES, per)]) for k in range(c.frames)]
-    if any(len(icon) > 0xFFFF for icon in icons):
-        raise ValueError(f'ANI frame for {c.name} exceeds the Windows 64 KiB limit')
+def write_windows_cursor(c, base, f=1.0):
+    per = {N: place(c, N * f / 32, N) for N in WIN_SIZES}
+    if c.frames == 1:   # uncompressed DIB up to 48 px (oldest loaders), PNG above
+        open(base + '.cur', 'wb').write(_cur([(N, hx, hy, _dib(fr[0]) if N <= 48 else _png(fr[0]))
+                                              for N, (fr, hx, hy) in per.items()]))
+        return os.path.basename(base) + '.cur', []
+    png = {N: [_png_small(im) for im in fr] for N, (fr, hx, hy) in per.items()}
+    frame = lambda sizes, k: 6 + 16 * len(sizes) + sum(len(png[N][k]) for N in sizes)
+    use = []
+    for N in list(dict.fromkeys([N for N in ANI_PRIORITY if N in per] + WIN_SIZES)):
+        if all(frame(use + [N], k) <= ANI_FRAME_LIMIT for k in range(c.frames)):
+            use.append(N)
+    use.sort()
+    icons = [_cur([(N, per[N][1], per[N][2], png[N][k]) for N in use]) for k in range(c.frames)]
     jiffies = max(1, round(c.delay * 60))
     chunk = lambda t, d: t + struct.pack('<I', len(d)) + d + (b'\0' if len(d) % 2 else b'')
     anih = struct.pack('<9I', 36, c.frames, c.frames, 0, 0, 0, 0, jiffies, 1)
     body = b'ACON' + chunk(b'anih', anih) + chunk(b'LIST', b'fram' + b''.join(chunk(b'icon', i) for i in icons))
     open(base + '.ani', 'wb').write(b'RIFF' + struct.pack('<I', len(body)) + body)
-    return os.path.basename(base) + '.ani'
+    return os.path.basename(base) + '.ani', [N for N in WIN_SIZES if N not in use]
 
 
 WIN_ROLES = [  # registry value, cursor (None = keep Windows default; macOS has no equivalent)
@@ -186,30 +203,77 @@ WIN_ROLES = [  # registry value, cursor (None = keep Windows default; macOS has 
     ('Pin', None), ('Person', None)]
 
 
-def build_windows(cursors):
-    d = os.path.join(OUT, 'windows', THEME); os.makedirs(d)
-    files = {n: write_windows_cursor(c, os.path.join(d, n)) for n, c in cursors.items()}
-    P = '%10%\\%CUR_DIR%\\'
-    path = lambda n: (P + files[n]) if n else ''
-    lines = ['; macOS 27 Golden Gate cursor scheme for Windows 10 / 11',
-             '; Right-click > Install (Windows 11: Show more options > Install)', '',
-             '[Version]', 'signature="$CHICAGO$"', '',
-             '[DefaultInstall]', 'CopyFiles = Scheme.Cur', 'AddReg    = Scheme.Reg, Wreg', '',
-             '[DestinationDirs]', 'Scheme.Cur = 10,"%CUR_DIR%"', '',
-             '[Scheme.Reg]',
-             'HKCU,"Control Panel\\Cursors\\Schemes","%SCHEME_NAME%",,"' + ','.join(path(v) for _, v in WIN_ROLES) + '"', '',
-             '[Wreg]', 'HKCU,"Control Panel\\Cursors",,0x00020000,"%SCHEME_NAME%"']
-    lines += [f'HKCU,"Control Panel\\Cursors",{k},0x00020000,"{path(v)}"' for k, v in WIN_ROLES]
-    lines += ['', '[Scheme.Cur]'] + sorted(files.values()) + ['', '[Strings]',
-              f'CUR_DIR     = "Cursors\\{THEME}"', 'SCHEME_NAME = "macOS 27 Golden Gate"']
-    open(os.path.join(d, 'install.inf'), 'w', newline='\r\n').write('\n'.join(lines) + '\n')
+INSTALL_BAT = r'''@echo off
+setlocal EnableExtensions
+title {scheme} cursors - one-click install
+
+set "SRC=%~dp0"
+set "DEST=%SystemRoot%\Cursors\{folder}"
+set "SCHEME={scheme}"
+
+rem Writing into %SystemRoot%\Cursors needs administrator rights.
+rem If this window is not elevated, relaunch the script elevated.
+whoami /groups | findstr /c:"S-1-16-12288" >nul 2>&1
+if errorlevel 1 (
+    echo Administrator rights are needed to copy the cursors into:
+    echo   %DEST%
+    echo A Windows prompt will ask you to confirm.
+    powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process -FilePath '%~f0' -Verb RunAs"
+    exit /b
+)
+
+echo [1/3] Copying cursors to %DEST% ...
+if not exist "%DEST%" mkdir "%DEST%"
+copy /y "%SRC%*.cur" "%DEST%\" >nul
+copy /y "%SRC%*.ani" "%DEST%\" >nul
+
+echo [2/3] Registering the "%SCHEME%" scheme ...
+set "LIST={list}"
+reg add "HKCU\Control Panel\Cursors\Schemes" /v "%SCHEME%" /t REG_SZ /d "%LIST%" /f >nul
+reg add "HKCU\Control Panel\Cursors" /ve /t REG_SZ /d "%SCHEME%" /f >nul
+{roles}
+
+echo [3/3] Reloading the cursor set ...
+rundll32.exe user32.dll,UpdatePerUserSystemParameters
+powershell -NoProfile -ExecutionPolicy Bypass -Command "Add-Type -MemberDefinition '[DllImport(\"user32.dll\")] public static extern bool SystemParametersInfo(int u, int p, System.IntPtr v, int f);' -Name CursorApi -Namespace Win32; [void][Win32.CursorApi]::SystemParametersInfo(87, 0, [System.IntPtr]::Zero, 0)"
+
+echo.
+echo Done - the {scheme} cursors are now active.
+echo Changing the pointer size in Settings resets Windows to its default cursors:
+echo choose the size first, then run this script again.
+echo To undo: Mouse settings - Pointers - choose "Windows Default" and click Apply.
+echo.
+pause
+endlocal
+'''
+
+
+def build_windows(folder, scheme, f):
+    """Cursors without the baked shadow: Windows draws its own pointer shadow
+    (Mouse settings > Pointers > Enable pointer shadow, on by default)."""
+    cursors = load_all(shadow=False)
+    d = os.path.join(OUT, 'windows', folder); os.makedirs(d)
+    files, omitted = {}, {}
+    for n, c in cursors.items():
+        files[n], miss = write_windows_cursor(c, os.path.join(d, n), f)
+        if miss:
+            omitted[n] = miss
+    path = lambda n: ('%DEST%\\' + files[n]) if n else ''
+    roles = '\n'.join(f'reg add "HKCU\\Control Panel\\Cursors" /v {k} /t REG_SZ /d "{path(v)}" /f >nul'
+                      for k, v in WIN_ROLES)
+    bat = INSTALL_BAT.format(scheme=scheme, folder=folder, list=','.join(path(v) for _, v in WIN_ROLES), roles=roles)
+    open(os.path.join(d, 'install.bat'), 'w', newline='\r\n').write(bat)
+    return omitted
 
 
 # ---------------------------------------------------------------- Linux (Xcursor)
 # Nominal sizes the desktop picks from. The image canvas is 4/3 of the
 # nominal size (24 -> 32 px, as in WhiteSur and other themes): using the
 # nominal size as the canvas made every cursor look a third too small
-# next to other themes at the same system setting.
+# next to other themes at the same system setting. Xcursor images may be
+# larger than that canvas, so a cursor whose artwork plus shadow is bigger
+# (copy, not-allowed, poof, busy arrow) gets a larger canvas instead of
+# being shrunk: every cursor keeps exactly the same scale.
 X_SIZES = [24, 32, 48, 64, 96]
 X_ALIASES = {
     'arrow': ['default', 'left_ptr', 'top_left_arrow', 'arrow', 'right_ptr'],
@@ -251,7 +315,9 @@ def write_xcursor(c, path):
     images = []
     for N in X_SIZES:
         canvas = round(N * 4 / 3)
-        frames, hx, hy = square(c, canvas / 32, canvas)
+        scale = canvas / 32
+        bb = _bbox(c.render(scale))
+        frames, hx, hy = place(c, scale, max(canvas, bb[2], bb[3]))
         images += [(N, hx, hy, f) for f in frames]
     delay = max(1, round(c.delay * 1000)) if c.frames > 1 else 0
     pos, toc, chunks = 16 + 12 * len(images), b'', b''
@@ -338,12 +404,26 @@ def build_macos(cursors):
     plistlib.dump(cape, open(os.path.join(d, f'{THEME}.cape'), 'wb'), fmt=plistlib.FMT_XML)
 
 
+WIN_README = (
+    'macOS 27 Golden Gate cursors for Windows 10 / 11\n'
+    '{name}\n\n'
+    '1. Set the pointer size first: Settings > Accessibility > Mouse pointer and touch > Size.\n'
+    '   (Changing the size later resets Windows to its default cursors; just run install.bat again.)\n'
+    '2. Double-click install.bat and confirm the administrator prompt.\n\n'
+    'Size compared with macOS at pointer size {ladder}.\n'
+    'Display scaling does not change these ratios. Use {other}.\n'
+    'The shadow is drawn by Windows: Mouse settings > Pointers > Enable pointer shadow.\n\n'
+    'Undo: Mouse settings > Pointers > choose "Windows Default" and click Apply.\n')
+
+
 if __name__ == '__main__':
     shutil.rmtree(OUT, ignore_errors=True)
     cursors = load_all()
     build_macos(cursors)
-    build_windows(cursors)
     build_linux(cursors)
+    for folder, scheme, f in WIN_VARIANTS:
+        for n, miss in build_windows(folder, scheme, f).items():
+            print(f'{folder}/{n}.ani: sizes {miss} scaled by Windows from the next larger one (ANI frame limit)')
     readmes = {
         os.path.join(OUT, 'macos', 'README.txt'):
             'macOS 27 Golden Gate cursors for older macOS\n\n'
@@ -351,18 +431,21 @@ if __name__ == '__main__':
             '2. Double-click macOS27-GoldenGate.cape (or File > Import in Mousecape).\n'
             '3. Select it and press Cmd+Return to apply.\n'
             'Undo: Mousecape > Reset to Default.\n',
-        os.path.join(OUT, 'windows', THEME, 'README.txt'):
-            'macOS 27 Golden Gate cursors for Windows 10 / 11\r\n\r\n'
-            '1. Right-click install.inf > Install (Windows 11: Show more options > Install).\r\n'
-            '2. Settings > Bluetooth & devices > Mouse > Additional mouse settings > Pointers.\r\n'
-            '3. Choose the "macOS 27 Golden Gate" scheme and click Apply.\r\n'
-            'Undo: choose "Windows Default" and click Apply.\r\n',
+        os.path.join(OUT, 'windows', THEME, 'README.txt'): WIN_README.format(
+            name='Standard: the same size as macOS.',
+            ladder='1 = 1x, 2 = 1.5x, 3 = 2x, 4 = 2.5x',
+            other=f'{THEME}-HalfStep for the sizes in between'),
+        os.path.join(OUT, 'windows', THEME + '-HalfStep', 'README.txt'): WIN_README.format(
+            name='Half-step: 5/6 of the Standard size, for the steps in between.',
+            ladder='1 = 0.83x, 2 = 1.25x, 3 = 1.67x, 4 = 2.08x',
+            other=f'{THEME} for 1x, 1.5x, 2x and 2.5x'),
         os.path.join(OUT, 'linux', THEME, 'README.txt'):
             'macOS 27 Golden Gate cursors for Linux\n\n'
             'Run: sh install.sh\n'
             'Or copy this folder to ~/.icons/ and select macOS27-GoldenGate in your cursor settings.\n',
     }
     for path, text in readmes.items():
-        open(path, 'w', newline='').write(text)
+        crlf = os.path.relpath(path, OUT).split(os.sep)[0] == 'windows'
+        open(path, 'w', newline='\r\n' if crlf else '').write(text)
     shutil.rmtree(TMP, ignore_errors=True)
     print(f'Built {len(cursors)} cursors into {OUT}')

@@ -91,7 +91,7 @@ macOS has no separate cursor artwork for light and dark appearance. The window s
 
 [`tools/build.py`](../tools/build.py) renders every cursor from the sources above:
 
-- HIServices PDFs are rasterised with poppler (`pdftocairo`) at each target scale, and the shadow described in `info.plist` is baked in (macOS adds it at runtime).
+- HIServices PDFs are rasterised with poppler (`pdftocairo`) at each target scale, and the shadow described in `info.plist` is baked in (macOS adds it at runtime). The Windows themes leave it out, because Windows draws its own pointer shadow.
 - SkyLight bitmaps are used at their native scale when available, otherwise downsampled from the largest representation.
-- For Windows and Linux each image is placed on a square canvas (32 px = 100 %); the hotspot is carried over and, where the artwork would overflow the canvas, the image is shifted rather than cropped.
+- For Windows and Linux each image is placed on a square canvas (32 px = 100 % on Windows, 4/3 of the nominal size on Linux) at exactly the same scale for every cursor: the artwork is never shrunk or cropped, only shifted with its hotspot where it would cross an edge. On Linux a cursor whose artwork and shadow are larger than the canvas (copy, not-allowed, poof, busy arrow) gets a larger canvas, which Xcursor allows.
 - Animated cursors become `.ani` (Windows), multi-frame Xcursor (Linux) and multi-frame cape entries (Mousecape), keeping Apple's frame timing.
